@@ -1,0 +1,189 @@
+import json
+import boto3
+import pandas as pd
+import psycopg2
+from datetime import datetime
+
+# -------------------------------
+# Transformation Functions
+# -------------------------------
+
+def album(data):
+    album_list = []
+    for row in data['items']:
+        album_id = row['track']['album']['id']
+        album_name = row['track']['album']['name']
+        album_release_date = row['track']['album']['release_date']
+        album_total_tracks = row['track']['album']['total_tracks']
+        album_url = row['track']['album']['external_urls']['spotify']
+
+        album_list.append({
+            'album_id': album_id,
+            'name': album_name,
+            'release_date': album_release_date,
+            'total_tracks': album_total_tracks,
+            'url': album_url
+        })
+    return album_list
+
+
+def artist(data):
+    artist_list = []
+    for row in data['items']:
+        for key, value in row.items():
+            if key == "track":
+                for artist in value['artists']:
+                    artist_list.append({
+                        'artists_id': artist['id'],
+                        'artists_name': artist['name'],
+                        'external_url': artist['href']
+                    })
+    return artist_list
+
+
+def songs(data):
+    song_list = []
+    for row in data['items']:
+        song_id = row['track']['id']
+        song_name = row['track']['name']
+        song_duration = row['track']['duration_ms']
+        song_url = row['track']['external_urls']['spotify']
+        song_popularity = row['track']['popularity']
+        song_added = row['added_at']
+        album_id = row['track']['album']['id']
+        artist_id = row['track']['album']['artists'][0]['id']
+
+        song_list.append({
+            'song_id': song_id,
+            'song_name': song_name,
+            'duration_ms': song_duration,
+            'url': song_url,
+            'popularity': song_popularity,
+            'song_added': song_added,
+            'album_id': album_id,
+            'artist_id': artist_id
+        })
+    return song_list
+
+
+# -------------------------------
+# Lambda Handler
+# -------------------------------
+
+def lambda_handler(event, context):
+    s3 = boto3.client('s3')
+    Bucket = "your-bucket-name
+    "
+    Key = "raw_data/to_processed/"
+
+    spotify_data = []
+    spotify_keys = []
+
+    # --- Load JSON files from S3 ---
+    for file in s3.list_objects(Bucket=Bucket, Prefix=Key)['Contents']:
+        file_key = file['Key']
+        if file_key.endswith(".json"):
+            response = s3.get_object(Bucket=Bucket, Key=file_key)
+            content = response['Body']
+            jsonObject = json.loads(content.read())
+            spotify_data.append(jsonObject)
+            spotify_keys.append(file_key)
+
+    # --- Process Each File ---
+    for data in spotify_data:
+        album_list = album(data)
+        artist_list = artist(data)
+        song_list = songs(data)
+
+        album_df = pd.DataFrame.from_dict(album_list).drop_duplicates(subset=['album_id'])
+        artist_df = pd.DataFrame.from_dict(artist_list).drop_duplicates(subset=['artists_id'])
+        song_df = pd.DataFrame.from_dict(song_list)
+
+        # Convert release_date and song_added safely
+        album_df['release_date'] = pd.to_datetime(album_df['release_date'], errors='coerce')
+        song_df['song_added'] = pd.to_datetime(song_df['song_added'], errors='coerce')
+
+        # Replace NaT/NaN with None for psycopg2
+        album_df = album_df.astype(object).where(pd.notnull(album_df), None)
+        artist_df = artist_df.astype(object).where(pd.notnull(artist_df), None)
+        song_df = song_df.astype(object).where(pd.notnull(song_df), None)
+
+        # Convert datetimes to ISO strings or None
+        album_df['release_date'] = album_df['release_date'].apply(
+            lambda x: x.isoformat() if pd.notnull(x) else None
+        )
+        song_df['song_added'] = song_df['song_added'].apply(
+            lambda x: x.isoformat() if pd.notnull(x) else None
+        )
+
+        # -------------------------------
+        # Fix: Ensure all artists exist
+        # -------------------------------
+        artist_ids_in_artist_df = set(artist_df['artists_id'])
+        artist_ids_in_songs = set(song_df['artist_id'])
+        missing_artists = artist_ids_in_songs - artist_ids_in_artist_df
+
+        # Add placeholder artists for missing IDs
+        if missing_artists:
+            missing_df = pd.DataFrame([{
+                'artists_id': a,
+                'artists_name': 'Unknown Artist',
+                'external_url': None
+            } for a in missing_artists])
+            artist_df = pd.concat([artist_df, missing_df], ignore_index=True)
+
+        artist_df = artist_df.drop_duplicates(subset=['artists_id'])
+
+        # -------------------------------
+        # PostgreSQL Connection
+        # -------------------------------
+        try:
+            conn = psycopg2.connect(
+                host="your-host-name",
+                port="your-port",
+                database="your-database",
+                user="your-userid",
+                password="your-password"   # <-- Replace with your real password
+            )
+            cur = conn.cursor()
+
+            # --- Insert into artist table ---
+            for _, row in artist_df.iterrows():
+                cur.execute("""
+                    INSERT INTO artist (artists_id, artists_name, external_url)
+                    VALUES (%s, %s, %s)
+                    ON CONFLICT (artists_id) DO NOTHING;
+                """, (row['artists_id'], row['artists_name'], row['external_url']))
+
+            # --- Insert into album table ---
+            for _, row in album_df.iterrows():
+                cur.execute("""
+                    INSERT INTO album (album_id, name, release_date, total_tracks, url)
+                    VALUES (%s, %s, %s, %s, %s)
+                    ON CONFLICT (album_id) DO NOTHING;
+                """, (row['album_id'], row['name'], row['release_date'],
+                      row['total_tracks'], row['url']))
+
+            # --- Insert into song table ---
+            for _, row in song_df.iterrows():
+                cur.execute("""
+                    INSERT INTO song (song_id, song_name, duration_ms, url, popularity,
+                                      song_added, album_id, artist_id)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                    ON CONFLICT (song_id) DO NOTHING;
+                """, (row['song_id'], row['song_name'], row['duration_ms'], row['url'],
+                      row['popularity'], row['song_added'], row['album_id'], row['artist_id']))
+
+            conn.commit()
+            cur.close()
+            conn.close()
+
+        except Exception as e:
+            print(f"Error connecting to PostgreSQL: {e}")
+            return {"statusCode": 500, "body": json.dumps(str(e))}
+
+    return {
+        'statusCode': 200,
+        'body': json.dumps("Data loaded successfully into PostgreSQL!")
+    }
+
